@@ -14,7 +14,7 @@ import requests
 ############################################################################################
 
 # Path to the folder where the map will be saved
-MAP_PATH = "../assets/maps/map_2/"
+MAP_PATH = "../assets/maps_custom/map_2/"
 class FlightZone:
     """A rectangle shaped flight area defined by 2 points (latitudes and longitudes)"""
     def __init__(self, top_left_lat, top_left_lon,\

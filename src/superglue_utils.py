@@ -12,12 +12,16 @@ from superglue_lib.models.utils import (AverageTimer, VideoStreamer,
 torch.set_grad_enabled(False)
 
 
-def match_image(): 
+def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=True): 
     """
-    Wrapper function for matching two images, provides an interface to superglue model
+    Wrapper function for matching one query image against map images.
+    - query image is expected as the first image in `../assets/map_custom/` (e.g., 1_query_image.png).
+    - map images are the subsequent images.
+    - search_order can reorder map image traversal indices.
+    - stop_on_good_match can break early when `max_matches` passes threshold.
     """
     center = None
-    input = '../assets/map/'
+    input = '../assets/map_custom/'
     output_dir = "../results"
     image_glob = ['*.png', '*.jpg', '*.jpeg', '*.JPG']
     skip = 1
@@ -35,6 +39,7 @@ def match_image():
     show_keypoints = True # Show the detected keypoints.
     no_display = False
     force_cpu = False # Force CPU mode. It is significantly slower, but allows the model to run on systems withou dedicated GPU.
+    good_match_threshold = 20 # Stop searching if a match with more than this number of features is found
     
    
     if len(resize) == 2 and resize[1] == -1:
@@ -69,6 +74,11 @@ def match_image():
 
     vs = VideoStreamer(input, resize, skip,
                        image_glob, max_length)
+    if search_order is not None:
+        query = vs.listing[0]
+        map_listing = vs.listing[1:]
+        reordered_map = [map_listing[i] for i in search_order]
+        vs.listing = [query] + reordered_map
     frame, ret = vs.next_frame()
     assert ret, 'Error when reading the first frame (try different --input?)'
 
@@ -93,7 +103,7 @@ def match_image():
     timer = AverageTimer()
 
     satellite_map_index = None # index of the satellite photo in the map where the best match was found
-    index = 0 # index of the sattelite photo if a match was found
+    current_index = 0 # index of the sattelite photo if a match was found
     max_matches = -1 # max number of matches, used to keep track of the best match
     MATCHED = False # flag to indicate if a match was found
     located_image = None # the image of the satellite photo where the best match was found
@@ -154,7 +164,10 @@ def match_image():
                 cv2.circle(frame, center, radius = 10, color = (255, 0, 255), thickness = 5)
                 cv2.circle(last_frame, (int(features_mean[0]), int(features_mean[1])), radius = 10, color = (255, 0, 0), thickness = 2)
                 center = (cX / frame.shape[1] ,cY /frame.shape[0] )
-                satellite_map_index = index
+                if search_order is not None:
+                    satellite_map_index = search_order[current_index]
+                else:
+                    satellite_map_index = current_index
                 max_matches = len(mkpts1)
                 MATCHED = True
 
@@ -176,6 +189,8 @@ def match_image():
 
         if MATCHED == True:
             located_image = out
+            if max_matches > good_match_threshold:
+                break
         
 
         if not no_display:
@@ -209,7 +224,7 @@ def match_image():
 
         timer.update('viz')
         timer.print()  
-        index += 1  
+        current_index += 1  
 
         if output_dir is not None:
             #stem = 'matches_{:06}_{:06}'.format(last_image_id, vs.i-1)

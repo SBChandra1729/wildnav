@@ -9,8 +9,8 @@ import superglue_utils
 # Important variables
 ############################################################################################################
 
-map_path = "../assets/map/"
-map_filename = "../assets/map/map.csv" #  csv file with the sattelite geo tagged images
+map_path = "../assets/map_custom/"
+map_filename = "../assets/map_custom/map.csv" #  csv file with the sattelite geo tagged images
 drone_photos_filename = "../assets/query/photo_metadata.csv" # csv file with the geo tagged drone images;
                                                              # the geo coordinates are only used to compare
                                                              # the calculated coordinates with the real ones
@@ -92,7 +92,7 @@ def csv_read_sat_map(filename):
     "photo_name.png",60.506787,22.311631,60.501037,22.324467
     """
     geo_list = []
-    photo_path = "../assets/map/"
+    photo_path = "../assets/map_custom/"
     print("opening: ",filename)
     with open(filename) as csv_file:
         csv_reader = csv.reader(csv_file, delimiter=',')
@@ -139,13 +139,35 @@ def calculate_geo_pose(geo_photo, center, features_mean,  shape):
     return latitude, longitude
 
 
+def generate_binary_search_order(n):
+    order = []
+    used = set()
 
+    def add(idx):
+        if 0 <= idx < n and idx not in used:
+            order.append(idx)
+            used.add(idx)
+
+    # edges
+    add(0)
+    add(n-1)
+
+    step = 2
+
+    while len(order) < n:
+        for i in range(1, step, 2):
+            idx = int(i * (n-1) / step)
+            add(idx)
+        step *= 2
+
+    return order
 #######################################
 # MAIN
 #######################################
 
 #Read all the geo tagged images that make up the sattelite map used for reference
 geo_images_list = csv_read_sat_map(map_filename)
+search_order = generate_binary_search_order(len(geo_images_list))
 
 #Read all the geo tagged drone that will located in the map
 drone_images_list = csv_read_drone_images(drone_photos_filename)
@@ -181,7 +203,7 @@ for drone_image in drone_images_list:
         cv2.imwrite(map_path + "1_query_image.png", photo)
 
         #Call superglue wrapper function to match the query image to the map
-        satellite_map_index_new, center_new, located_image_new, features_mean_new, query_image_new, feature_number = superglue_utils.match_image()
+        satellite_map_index_new, center_new, located_image_new, features_mean_new, query_image_new, feature_number = superglue_utils.match_image(search_order)
         
         # If the drone image was located in the map and the number of features is greater than the previous best match, then update the best match
         # Sometimes the pixel center returned by the perspective transform exceeds 1, discard the resuls in that case
