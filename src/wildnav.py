@@ -1,4 +1,5 @@
 """Core module. Contains the main functions for the project."""
+import os
 import csv
 import cv2
 import haversine as hs
@@ -9,8 +10,8 @@ import superglue_utils
 # Important variables
 ############################################################################################################
 
-map_path = "../assets/map_custom/"
-map_filename = "../assets/map_custom/map.csv" #  csv file with the sattelite geo tagged images
+map_path = os.path.join(os.path.dirname(__file__), "..", "assets", "map_custom") + os.sep
+map_filename = os.path.join(os.path.dirname(__file__), "..", "assets", "map_custom", "map.csv") # csv file with the satellite geo tagged images
 drone_photos_filename = "../assets/query/photo_metadata.csv" # csv file with the geo tagged drone images;
                                                              # the geo coordinates are only used to compare
                                                              # the calculated coordinates with the real ones
@@ -169,6 +170,13 @@ def generate_binary_search_order(n):
 geo_images_list = csv_read_sat_map(map_filename)
 search_order = generate_binary_search_order(len(geo_images_list))
 
+ROTATION_SEARCH_ENABLED = False  # set True to test multiple orientations
+# Speed knobs to reduce runtime
+COARSE_STRIDE = 4          # sample every Nth tile in coarse pass
+FINE_WINDOW = 2            # refine on +/- this many tiles around best coarse index
+EARLY_EXIT_FEATURES = 30   # skip remaining rotations if we already have this many features
+GOOD_MATCH_THRESHOLD = 6   # lower threshold to accept matches sooner
+
 #Read all the geo tagged drone that will located in the map
 drone_images_list = csv_read_drone_images(drone_photos_filename)
 
@@ -187,34 +195,86 @@ for drone_image in drone_images_list:
     photo =  cv2.imread(drone_image.filename) # read the drone image
     
 
-    max_features = 0 # keep track of the best match, more features = better match
+    best_features = -1  # keep track of the best match, more features = better match
+    early_exit_hit = False
     located = False # flag to indicate if the drone image was located in the map
     center = None # center of the drone image in the map
+    satellite_map_index = None
+    located_image = None
+    features_mean = None
+    query_image = None
 
 
-    rotations = [20] # list of rotations to try
-                     # keep in mind GNSS metadata could have wrong rotation angle
-                     # so we try to match the image with different (manually established) rotations
+    # list of rotations to try (degrees). Controlled by ROTATION_SEARCH_ENABLED.
+    rotations = [0, 90, 180, 270] if ROTATION_SEARCH_ENABLED else [0]
 
-    # Iterate through all the rotations, in this case only one rotation
+    # Build a coarse search order to skip tiles and speed up matching
+    coarse_order = search_order[::COARSE_STRIDE] if COARSE_STRIDE > 1 else search_order
+    if not coarse_order:
+        coarse_order = search_order
+
+    # Iterate rotations; for each rotation, search all tiles
     for rot in rotations:
-        
-        # Write the query photo to the map folder
-        cv2.imwrite(map_path + "1_query_image.png", photo)
+        if rot == 0:
+            rotated_photo = photo
+        elif rot == 90:
+            rotated_photo = cv2.rotate(photo, cv2.ROTATE_90_CLOCKWISE)
+        elif rot == 180:
+            rotated_photo = cv2.rotate(photo, cv2.ROTATE_180)
+        elif rot == 270:
+            rotated_photo = cv2.rotate(photo, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        else:
+            rotated_photo = photo
 
-        #Call superglue wrapper function to match the query image to the map
-        satellite_map_index_new, center_new, located_image_new, features_mean_new, query_image_new, feature_number = superglue_utils.match_image(search_order)
-        
-        # If the drone image was located in the map and the number of features is greater than the previous best match, then update the best match
-        # Sometimes the pixel center returned by the perspective transform exceeds 1, discard the resuls in that case
-        if (feature_number > max_features and center_new[0] < 1 and center_new[1] < 1):
-            satellite_map_index = satellite_map_index_new
+        cv2.imwrite(map_path + "1_query_image.png", rotated_photo)
+
+        satellite_map_index_new, center_new, located_image_new, features_mean_new, query_image_new, feature_number = superglue_utils.match_image(coarse_order, good_match_threshold=GOOD_MATCH_THRESHOLD, surround_frames=1, no_display=True, output_dir=None)
+        print(f"Checked rotation {rot} across {len(coarse_order)} tiles -> matches: {feature_number}")
+
+        if (feature_number > best_features and center_new[0] < 1 and center_new[1] < 1):
+            satellite_map_index = satellite_map_index_new        
             center = center_new
             located_image = located_image_new
             features_mean = features_mean_new
             query_image = query_image_new
-            max_features = feature_number
+            best_features = feature_number
             located = True
+
+        if feature_number >= EARLY_EXIT_FEATURES and center_new[0] < 1 and center_new[1] < 1:
+            early_exit_hit = True
+            break
+
+    # Optional fine search around the best coarse tile to recover accuracy (skipped if early-exit hit)
+    if (not early_exit_hit) and located and satellite_map_index is not None:
+        start_idx = max(0, satellite_map_index - FINE_WINDOW)
+        end_idx = min(len(geo_images_list) - 1, satellite_map_index + FINE_WINDOW)
+        fine_order = list(range(start_idx, end_idx + 1))
+
+        for rot in rotations:
+            if rot == 0:
+                rotated_photo = photo
+            elif rot == 90:
+                rotated_photo = cv2.rotate(photo, cv2.ROTATE_90_CLOCKWISE)
+            elif rot == 180:
+                rotated_photo = cv2.rotate(photo, cv2.ROTATE_180)
+            elif rot == 270:
+                rotated_photo = cv2.rotate(photo, cv2.ROTATE_90_COUNTERCLOCKWISE)
+            else:
+                rotated_photo = photo
+            cv2.imwrite(map_path + "1_query_image.png", rotated_photo)
+            satellite_map_index_new, center_new, located_image_new, features_mean_new, query_image_new, feature_number = superglue_utils.match_image(fine_order, good_match_threshold=GOOD_MATCH_THRESHOLD, surround_frames=1, no_display=True, output_dir=None)
+            print(f"Fine search rotation {rot} on window {fine_order} -> matches: {feature_number}")
+            if (feature_number > best_features and center_new[0] < 1 and center_new[1] < 1):
+                satellite_map_index = satellite_map_index_new        
+                center = center_new
+                located_image = located_image_new
+                features_mean = features_mean_new
+                query_image = query_image_new
+                best_features = feature_number
+            if feature_number >= EARLY_EXIT_FEATURES and center_new[0] < 1 and center_new[1] < 1:
+                early_exit_hit = True
+                break
+            
     photo_name = drone_image.filename.split("/")[-1]
 
     # If the drone image was located in the map, calculate the geographical location of the drone image

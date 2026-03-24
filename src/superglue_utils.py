@@ -12,17 +12,22 @@ from superglue_lib.models.utils import (AverageTimer, VideoStreamer,
 torch.set_grad_enabled(False)
 
 
-def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=True): 
+_MATCHING_CACHE = None
+_MATCHING_DEVICE = None
+
+
+def match_image(search_order=None, good_match_threshold=20, surround_frames=1, no_display=True, output_dir=None): 
     """
     Wrapper function for matching one query image against map images.
     - query image is expected as the first image in `../assets/map_custom/` (e.g., 1_query_image.png).
     - map images are the subsequent images.
     - search_order can reorder map image traversal indices.
-    - stop_on_good_match can break early when `max_matches` passes threshold.
+    - good_match_threshold triggers early-exit for strong match.
+    - surround_frames controls how many additional map frames to verify after a good match.
+    - no_display disables OpenCV GUI (faster batch execution).
     """
     center = None
     input = '../assets/map_custom/'
-    output_dir = "../results"
     image_glob = ['*.png', '*.jpg', '*.jpeg', '*.JPG']
     skip = 1
     max_length = 1000000
@@ -36,10 +41,9 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
     nms_radius = 4 # Non-maxima suppression: keypoints with similar responses in a small neighborhood are removed.
     sinkhorn_iterations = 20 # Number of Sinkhorn iterations for matching.
     match_threshold = 0.5 # Remove matches with low confidence. Set to -1 to keep all matches.
-    show_keypoints = True # Show the detected keypoints.
-    no_display = False
-    force_cpu = False # Force CPU mode. It is significantly slower, but allows the model to run on systems withou dedicated GPU.
-    good_match_threshold = 20 # Stop searching if a match with more than this number of features is found
+    show_keypoints = False # Show the detected keypoints.
+    force_cpu = False # Force CPU mode. It is significantly slower, but allows the model to run on systems without dedicated GPU.
+    # good_match_threshold is passed in as argument
     
    
     if len(resize) == 2 and resize[1] == -1:
@@ -55,8 +59,9 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
         raise ValueError('Cannot specify more than two integers for --resize')
 
     
+    global _MATCHING_CACHE, _MATCHING_DEVICE
     device = 'cuda' if torch.cuda.is_available() and not force_cpu else 'cpu'
-    print('Running inference on device \"{}\"'.format(device))
+    print('Running inference on device "{}"'.format(device))
     config = {
         'superpoint': {
             'nms_radius': nms_radius,
@@ -69,7 +74,12 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
             'match_threshold': match_threshold,
         }
     }
-    matching = Matching(config).eval().to(device)
+    if _MATCHING_CACHE is None or _MATCHING_DEVICE != device:
+        matching = Matching(config).eval().to(device)
+        _MATCHING_CACHE = matching
+        _MATCHING_DEVICE = device
+    else:
+        matching = _MATCHING_CACHE
     keys = ['keypoints', 'scores', 'descriptors']
 
     vs = VideoStreamer(input, resize, skip,
@@ -79,6 +89,8 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
         map_listing = vs.listing[1:]
         reordered_map = [map_listing[i] for i in search_order]
         vs.listing = [query] + reordered_map
+        # Adjust max_length to the reordered list to avoid IndexError
+        vs.max_length = len(vs.listing)
     frame, ret = vs.next_frame()
     assert ret, 'Error when reading the first frame (try different --input?)'
 
@@ -107,7 +119,11 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
     max_matches = -1 # max number of matches, used to keep track of the best match
     MATCHED = False # flag to indicate if a match was found
     located_image = None # the image of the satellite photo where the best match was found
-    features_mean = [0,0] # mean values of feature pixel coordinates 
+    features_mean = [0,0] # mean values of feature pixel coordinates
+
+    # Early-stop variables: when a strong match is found, check one surrounding frame then exit.
+    good_match_confirmed = False
+    surround_frames_to_check = 0
 
     while True:
         
@@ -190,10 +206,18 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
         if MATCHED == True:
             located_image = out
             if max_matches > good_match_threshold:
+                if not good_match_confirmed:
+                    # First solid match; check one more surrounding frame(s) then stop.
+                    good_match_confirmed = True
+                    surround_frames_to_check = surround_frames
+                elif surround_frames_to_check > 0:
+                    surround_frames_to_check -= 1
+
+            if good_match_confirmed and surround_frames_to_check == 0:
                 break
         
 
-        if not no_display:
+        if not no_display :
             cv2.imshow('SuperGlue matches', out)
             key = chr(cv2.waitKey(1) & 0xFF)
             if key == 'q':
@@ -223,7 +247,8 @@ def match_image(search_order=None, good_match_threshold=50, stop_on_good_match=T
                 show_keypoints = not show_keypoints
 
         timer.update('viz')
-        timer.print()  
+        if output_dir is not None:
+            timer.print()
         current_index += 1  
 
         if output_dir is not None:
